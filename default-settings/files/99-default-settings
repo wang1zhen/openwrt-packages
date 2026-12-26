@@ -1,20 +1,10 @@
 #!/bin/sh
 
-. /etc/openwrt_release
-
-if [ "${DISTRIB_TARGET%%/*}" != "x86" ] || [ "${DISTRIB_TARGET#*/}" != "64" ]; then
-	logger -t default-settings "Skipping device-specific defaults on target ${DISTRIB_TARGET:-unknown}"
-	exit 0
-fi
-
 uci -q get system.@personal_init[0] > /dev/null || uci -q add system personal_init > /dev/null
 
 uci -q batch <<-EOF
 	set luci.main.lang='auto'
 	set luci.main.mediaurlbase='/luci-static/bootstrap'
-
-	delete dhcp.@dnsmasq[0].logfacility
-	set dhcp.@dnsmasq[0].logfacility='/dev/null'
 
 	delete uhttpd.main.listen_http
 	delete uhttpd.main.listen_https
@@ -37,15 +27,13 @@ touch /etc/dropbear/authorized_keys
 chmod 0600 /etc/dropbear/authorized_keys
 grep -qxF "$ssh_key" /etc/dropbear/authorized_keys || printf '%s\n' "$ssh_key" >> /etc/dropbear/authorized_keys
 
-ports_ready=1
-for port in eth0 eth1 eth2 eth3; do
-	if [ ! -d "/sys/class/net/$port" ]; then
-		logger -t default-settings "Missing $port; preserving the generated network configuration"
-		ports_ready=0
-	fi
+eth_ports=''
+for dev in /sys/class/net/eth*; do
+	[ -d "$dev" ] || continue
+	eth_ports="$eth_ports ${dev##*/}"
 done
 
-if [ "$ports_ready" -eq 1 ]; then
+if [ -n "$eth_ports" ]; then
 	bridge_section=''
 	for section in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=device$/\1/p"); do
 		if [ "$(uci -q get "network.$section.name")" = 'br-lan' ]; then
@@ -63,20 +51,20 @@ if [ "$ports_ready" -eq 1 ]; then
 		EOF
 	fi
 
-	uci -q batch <<-EOF
-		delete network.$bridge_section.ports
-		add_list network.$bridge_section.ports='eth0'
-		add_list network.$bridge_section.ports='eth1'
-		add_list network.$bridge_section.ports='eth2'
-		add_list network.$bridge_section.ports='eth3'
+	uci -q delete "network.$bridge_section.ports"
+	for port in $eth_ports; do
+		uci -q add_list "network.$bridge_section.ports=$port"
+	done
 
+	uci -q batch <<-EOF
 		set network.lan='interface'
 		set network.lan.device='br-lan'
-		set network.lan.proto='dhcp'
-		delete network.lan.ipaddr
-		delete network.lan.netmask
-		delete network.lan.gateway
+		set network.lan.proto='static'
+		set network.lan.ipaddr='192.168.88.10'
+		set network.lan.netmask='255.255.255.0'
+		set network.lan.gateway='192.168.88.1'
 		delete network.lan.dns
+		add_list network.lan.dns='192.168.88.1'
 		delete network.lan.ip6assign
 
 		delete network.wan
@@ -96,8 +84,75 @@ if [ "$ports_ready" -eq 1 ]; then
 
 		set system.@personal_init[0].network='1'
 	EOF
-	uci -q commit network
 	uci -q commit dhcp
+else
+	logger -t default-settings "No eth* interface found; preserving the generated network configuration"
+fi
+
+uci -q set network.@globals[0].packet_steering='0'
+uci -q commit network
+
+if uci -q get irqbalance.irqbalance > /dev/null; then
+	uci -q set irqbalance.irqbalance.enabled='1'
+	uci -q commit irqbalance
+fi
+
+if uci -q get ttyd.@ttyd[0] > /dev/null; then
+	uci -q set ttyd.@ttyd[0].command='/bin/login'
+	uci -q commit ttyd
+fi
+
+nikki_changed=0
+if uci -q get nikki.log > /dev/null; then
+	uci -q set nikki.log.scheduled_clear_cron='0 4 * * *'
+	nikki_changed=1
+fi
+if uci -q get nikki.proxy > /dev/null; then
+	uci -q set nikki.proxy.tcp_mode='redirect'
+	uci -q set nikki.proxy.udp_mode='tproxy'
+	uci -q set nikki.proxy.bypass_china_mainland_ip='1'
+	uci -q set nikki.proxy.bypass_china_mainland_ip6='1'
+	nikki_changed=1
+fi
+if uci -q get nikki.mixin > /dev/null; then
+	uci -q set nikki.mixin.tun_enabled='0'
+	nikki_changed=1
+fi
+[ "$nikki_changed" -eq 1 ] && uci -q commit nikki
+
+if command -v yq > /dev/null 2>&1; then
+	agh_cfg="$(uci -q get adguardhome.config.config_file)"
+	agh_user="$(uci -q get adguardhome.config.user)"
+	agh_group="$(uci -q get adguardhome.config.group)"
+	agh_user="${agh_user:-adguardhome}"
+	agh_group="${agh_group:-adguardhome}"
+
+	for cfg in "$agh_cfg" /etc/adguardhome/adguardhome.yaml /etc/AdGuardHome.yaml; do
+		[ -n "$cfg" ] && [ -f "$cfg" ] || continue
+		yq -i '
+			.dns.ratelimit = 0 |
+			.dns.upstream_mode = "parallel" |
+			.dns.cache_optimistic = true |
+			(.dns.upstream_dns //= []) |= map(select(test("dns\\.pub") | not)) |
+			(.dns.bootstrap_dns //= []) |= map(select(test("dns\\.pub") | not)) |
+			(.dns.fallback_dns //= []) |= map(select(test("dns\\.pub") | not)) |
+			.filters = [
+				{"enabled": true, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt", "name": "AWAvenue Ads Rule", "id": 53},
+				{"enabled": true, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt", "name": "HaGeZi\u0027s Pro Blocklist", "id": 48}
+			]
+		' "$cfg"
+		chown "${agh_user}:${agh_group}" "$cfg" 2>/dev/null || true
+		break
+	done
+fi
+
+if [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+	ct_default="$(cat /proc/sys/net/netfilter/nf_conntrack_max)"
+	if [ -n "$ct_default" ] && [ "$ct_default" -gt 0 ] 2>/dev/null; then
+		ct_max=$((ct_default * 4))
+		mkdir -p /etc/sysctl.d
+		printf 'net.netfilter.nf_conntrack_max=%s\n' "$ct_max" > /etc/sysctl.d/99-conntrack.conf
+	fi
 fi
 
 uci -q commit luci

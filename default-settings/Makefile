@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=default-settings
-PKG_RELEASE:=30
+PKG_RELEASE:=31
 
 PKG_LICENSE:=GPL-2.0-only
 
@@ -15,13 +15,13 @@ include $(INCLUDE_DIR)/package.mk
 define Package/default-settings
   SECTION:=luci
   CATEGORY:=LuCI
-  TITLE:=Personal default settings for x86/64 four-port devices
-  DEPENDS:=@TARGET_x86_64 +luci +luci-ssl +luci-app-uhttpd
+  TITLE:=Personal default settings
+  DEPENDS:=+luci +luci-ssl +luci-app-uhttpd
   PKGARCH:=all
 endef
 
 define Package/default-settings/description
-  Personal first-boot defaults for x86/64 devices with eth0 through eth3.
+  Personal first-boot defaults.
 endef
 
 define Package/default-settings-chn
